@@ -410,11 +410,9 @@ class App: NSObject, NSApplicationDelegate {
 
     @objc func installHelper() {
         let user = NSUserName()
-        let rule = "\(user) ALL=(root) NOPASSWD: " + pmsetCmds.map { "/usr/bin/pmset \($0)" }.joined(separator: ", ") + "\n"
-        let tmp = NSTemporaryDirectory() + "pilotlight.sudoers"
-        try? rule.write(toFile: tmp, atomically: true, encoding: .utf8)
-        let sh = "/usr/sbin/visudo -cf '\(tmp)' && /usr/bin/install -m 0440 -o root -g wheel '\(tmp)' \(sudoersPath)"
-        NSAppleScript(source: "do shell script \"\(sh)\" with administrator privileges")?.executeAndReturnError(nil)
+        let rule = "\(user) ALL=(root) NOPASSWD: " + pmsetCmds.map { "/usr/bin/pmset \($0)" }.joined(separator: ", ")
+        NSAppleScript(source: "do shell script \"\(appleScriptEscaped(installScript(rule: rule)))\" with administrator privileges")?
+            .executeAndReturnError(nil)
         helperOK = FileManager.default.fileExists(atPath: sudoersPath)
         if helperOK { try? watchdog.register() }
         apply()
@@ -436,6 +434,24 @@ class App: NSObject, NSApplicationDelegate {
         helperOK = FileManager.default.fileExists(atPath: sudoersPath)
         refreshUI()
     }
+}
+
+// Root shell script that writes, checks and installs the sudoers rule. The rule is written by root
+// straight into /etc/sudoers.d, never into a user-writable temp file: otherwise another process
+// running as the user could swap the file between the visudo check and the install, and get a
+// root-owned rule of its own choosing. sudo ignores sudoers.d files with a "." in the name, so the
+// staging file is never live; mv makes the final file appear atomically, and only if visudo passed.
+func installScript(rule: String, dest: String = sudoersPath) -> String {
+    precondition(!rule.contains("'") && !dest.contains("'"))
+    let staging = dest + ".tmp"
+    return "umask 077; f='\(staging)'; /bin/rm -f \"$f\" && printf '%s\\n' '\(rule)' > \"$f\" && " +
+        "/usr/sbin/chown root:wheel \"$f\" && /bin/chmod 0440 \"$f\" && /usr/sbin/visudo -cf \"$f\" && " +
+        "/bin/mv -f \"$f\" '\(dest)' || { /bin/rm -f \"$f\"; exit 1; }"
+}
+
+// Escapes a string for use inside an AppleScript "..." literal.
+func appleScriptEscaped(_ s: String) -> String {
+    s.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
 }
 
 // Puts back exactly what lowPowerOn() saved, per power source.
@@ -473,6 +489,8 @@ if CommandLine.arguments.contains("--selftest") {
     precondition(isNewer("v1.0.1", than: "1.0.0") && isNewer("v1.10.0", than: "1.9.3") && isNewer("2", than: "1.9"))
     precondition(!isNewer("v1.0.0", than: "1.0.0") && !isNewer("v0.9", than: "1.0.0") && !isNewer("1.0", than: "1.0.0"))
     precondition(supportLinks.allSatisfy { URL(string: $0.1)?.host != nil })
+    precondition(!installScript(rule: "u ALL=(root) NOPASSWD: /usr/bin/pmset -a disablesleep 0").contains(NSTemporaryDirectory()))
+    precondition(appleScriptEscaped(#"a"b\c"#) == #"a\"b\\c"#)
     print("Self-test passed.")
     print("This Mac: lid \(hasLid ? "yes" : "no"), external display \(externalDisplayActive() ? "yes" : "no"), power setting \(powerModeSettings()?.key ?? "none"), " +
           "battery \(batteryPercent().map { "\($0)%" } ?? "on AC"), draw \(batteryDraw().map { String(format: "%.1f W", $0.watts) } ?? "n/a on AC")")
